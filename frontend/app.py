@@ -148,6 +148,7 @@ else:
 
 
 
+
 # ----------------------------------
 # Chat with your dataset
 # ----------------------------------
@@ -156,106 +157,136 @@ if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
 
+def display_chat_message(message):
+
+    with st.chat_message(message["role"]):
+
+        st.write(message["content"])
+
+        if message.get("sql_query"):
+            with st.expander("View generated SQL"):
+                st.code(message["sql_query"], language="sql")
+
+        if message.get("results") is not None:
+
+            if message["results"]:
+                result_df = pd.DataFrame(message["results"])
+
+                st.dataframe(
+                    result_df,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.caption(
+                    f"Records returned: {message['row_count']}"
+                )
+
+            else:
+                st.info("No records found for this question.")
+
+            if message.get("truncated"):
+                st.warning(
+                    "Only the first 500 records are displayed."
+                )
+
+
 if st.session_state.session_id:
 
     st.divider()
-
     st.subheader("💬 Chat with your data")
 
-    st.caption(
-        "Ask questions about your uploaded CSV using natural language."
-    )
-
-    # Display previous messages
     for message in st.session_state.chat_history:
+        display_chat_message(message)
 
-        with st.chat_message(message["role"]):
-
-            st.write(message["content"])
-
-            if message.get("sql_query"):
-
-                with st.expander("View generated SQL"):
-                    st.code(
-                        message["sql_query"],
-                        language="sql"
-                    )
-
-    # Chat input
     user_question = st.chat_input(
         "Ask something about your dataset..."
     )
 
     if user_question:
 
-        st.session_state.chat_history.append({
+        user_message = {
             "role": "user",
             "content": user_question
-        })
+        }
 
-        with st.chat_message("user"):
-            st.write(user_question)
+        st.session_state.chat_history.append(user_message)
+        display_chat_message(user_message)
 
-        with st.chat_message("assistant"):
+        assistant_message = None
 
-            with st.spinner("Generating SQL using Gemini..."):
+        with st.spinner("Processing your question..."):
 
-                try:
+            try:
 
-                    payload = {
+                response = requests.post(
+                    f"{API_URL}/chat",
+                    json={
                         "session_id": st.session_state.session_id,
                         "question": user_question
-                    }
+                    },
+                    timeout=120
+                )
 
-                    response = requests.post(
-                        f"{API_URL}/chat",
-                        json=payload,
-                        timeout=90
-                    )
+                if response.status_code == 200:
 
-                    if response.status_code == 200:
+                    result = response.json()
 
-                        result = response.json()
+                    if result["status"] == "clarification":
 
-                        if result["status"] == "success":
-
-                            st.success("SQL query generated successfully!")
-
-                            st.write(result["explanation"])
-
-                            st.code(
-                                result["sql_query"],
-                                language="sql"
-                            )
-
-                            st.info(
-                                "SQL execution will be integrated in Phase 3."
-                            )
-
-                            st.session_state.chat_history.append({
-                                "role": "assistant",
-                                "content": result["explanation"],
-                                "sql_query": result["sql_query"]
-                            })
-
-                        else:
-
-                            st.warning(result["explanation"])
-
-                            st.session_state.chat_history.append({
-                                "role": "assistant",
-                                "content": result["explanation"]
-                            })
+                        assistant_message = {
+                            "role": "assistant",
+                            "content": result["explanation"]
+                        }
 
                     else:
 
-                        error_message = response.json().get(
-                            "detail",
-                            "Unable to generate SQL."
-                        )
+                        assistant_message = {
+                            "role": "assistant",
+                            "content": result["explanation"],
+                            "sql_query": result["sql_query"],
+                            "results": result["results"],
+                            "row_count": result["row_count"],
+                            "truncated": result.get("truncated", False)
+                        }
 
-                        st.error(error_message)
+                else:
 
-                except requests.exceptions.RequestException as e:
+                    error_message = response.json().get(
+                        "detail",
+                        "Unable to process your question."
+                    )
 
-                    st.error(f"Backend connection error: {e}")
+                    assistant_message = {
+                        "role": "assistant",
+                        "content": f"Error: {error_message}"
+                    }
+
+            except requests.exceptions.Timeout:
+
+                assistant_message = {
+                    "role": "assistant",
+                    "content": "The request timed out. Please try again."
+                }
+
+            except requests.exceptions.ConnectionError:
+
+                assistant_message = {
+                    "role": "assistant",
+                    "content": "Cannot connect to the FastAPI backend."
+                }
+
+            except requests.exceptions.RequestException as e:
+
+                assistant_message = {
+                    "role": "assistant",
+                    "content": f"Request failed: {e}"
+                }
+
+        if assistant_message:
+
+            st.session_state.chat_history.append(
+                assistant_message
+            )
+
+            display_chat_message(assistant_message)

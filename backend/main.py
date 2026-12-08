@@ -1,11 +1,16 @@
 
 import uuid
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.csv_processor import process_csv
 from backend.database import get_table_schema, get_engine, TABLE_NAME
+from backend.query_executor import execute_query
 
 
 from pydantic import BaseModel, Field
@@ -129,20 +134,24 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=3, max_length=1000)
 
 
+
 @app.post("/chat")
 def chat_with_dataset(request: ChatRequest):
 
     try:
-        # 1. Retrieve dataset schema and sample records
-        dataset_context = get_dataset_context(request.session_id)
 
-        # 2. Generate SQL using Gemini
+        # STEP 1: Retrieve dataset context
+        dataset_context = get_dataset_context(
+            request.session_id
+        )
+
+        # STEP 2: Generate SQL using Gemini
         llm_response = generate_sql(
             question=request.question,
             dataset_context=dataset_context
         )
 
-        # 3. Handle clarification requests
+        # STEP 3: Handle clarification
         if llm_response["status"] == "clarification":
 
             return {
@@ -150,34 +159,72 @@ def chat_with_dataset(request: ChatRequest):
                 "status": "clarification",
                 "question": request.question,
                 "sql_query": None,
-                "explanation": llm_response["explanation"]
+                "explanation": llm_response["explanation"],
+                "columns": [],
+                "results": [],
+                "row_count": 0
             }
 
-        # 4. Validate generated SQL
+        # STEP 4: Validate SQL
         validation_result = validate_sql(
             llm_response["sql_query"]
         )
 
-        # 5. Return validated SQL
+        validated_sql = validation_result["sql_query"]
+
+        # STEP 5: Execute SQL on SQLite
+        query_result = execute_query(
+            session_id=request.session_id,
+            sql_query=validated_sql
+        )
+
+        df = query_result["dataframe"]
+
+        # STEP 6: Convert DataFrame to JSON records
+        results = df.to_json(
+            orient="records",
+            date_format="iso"
+        )
+
+        import json
+        results = json.loads(results)
+
+        # STEP 7: Return results
         return {
             "success": True,
             "status": "success",
             "question": request.question,
-            "sql_query": validation_result["sql_query"],
+            "sql_query": validated_sql,
             "explanation": llm_response["explanation"],
-            "execution_status": "pending"
+            "columns": df.columns.tolist(),
+            "results": results,
+            "row_count": query_result["row_count"],
+            "truncated": query_result["truncated"]
         }
 
     except ValueError as e:
+
+        logger.warning("Chat request failed: %s", str(e))
 
         raise HTTPException(
             status_code=400,
             detail=str(e)
         )
 
-    except Exception:
+    except TimeoutError as e:
 
         raise HTTPException(
-            status_code=502,
-            detail="Unable to generate SQL. Please try again."
+            status_code=408,
+            detail=str(e)
         )
+
+    except Exception:
+
+        logger.exception("Unexpected error in chat endpoint")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Something went wrong while processing your question."
+        )
+
+
