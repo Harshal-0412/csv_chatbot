@@ -6,7 +6,7 @@ import os
 load_dotenv()
 
 api_key = os.getenv("GEMINI_API_KEY")
-model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 if not api_key:
     raise ValueError("Gemini API key not found.")

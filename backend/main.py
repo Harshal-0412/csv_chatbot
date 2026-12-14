@@ -1,5 +1,6 @@
 
 import uuid
+import json
 
 import logging
 
@@ -11,6 +12,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.csv_processor import process_csv
 from backend.database import get_table_schema, get_engine, TABLE_NAME
 from backend.query_executor import execute_query
+
+from backend.conversation_service import (
+    save_conversation,
+    get_recent_conversation,
+    clear_conversation
+)
 
 
 from pydantic import BaseModel, Field
@@ -145,34 +152,54 @@ def chat_with_dataset(request: ChatRequest):
             request.session_id
         )
 
-        # STEP 2: Generate SQL using Gemini
-        llm_response = generate_sql(
-            question=request.question,
-            dataset_context=dataset_context
+        # STEP 2: Retrieve previous conversation
+        conversation_history = get_recent_conversation(
+            request.session_id,
+            limit=6
         )
 
-        # STEP 3: Handle clarification
+        # STEP 3: Generate SQL with conversation context
+        llm_response = generate_sql(
+            question=request.question,
+            dataset_context=dataset_context,
+            conversation_history=conversation_history
+        )
+
+        # STEP 4: Handle clarification
         if llm_response["status"] == "clarification":
+
+            explanation = llm_response["explanation"]
+
+            save_conversation(
+                session_id=request.session_id,
+                user_question=request.question,
+                sql_query=None,
+                explanation=explanation,
+                results=[],
+                columns=[],
+                row_count=0,
+                status="clarification"
+            )
 
             return {
                 "success": True,
                 "status": "clarification",
                 "question": request.question,
                 "sql_query": None,
-                "explanation": llm_response["explanation"],
+                "explanation": explanation,
                 "columns": [],
                 "results": [],
                 "row_count": 0
             }
 
-        # STEP 4: Validate SQL
+        # STEP 5: Validate SQL
         validation_result = validate_sql(
             llm_response["sql_query"]
         )
 
         validated_sql = validation_result["sql_query"]
 
-        # STEP 5: Execute SQL on SQLite
+        # STEP 6: Execute SQL
         query_result = execute_query(
             session_id=request.session_id,
             sql_query=validated_sql
@@ -180,25 +207,42 @@ def chat_with_dataset(request: ChatRequest):
 
         df = query_result["dataframe"]
 
-        # STEP 6: Convert DataFrame to JSON records
-        results = df.to_json(
-            orient="records",
-            date_format="iso"
+        # STEP 7: Convert results into JSON
+        results = json.loads(
+            df.to_json(
+                orient="records",
+                date_format="iso"
+            )
         )
 
-        import json
-        results = json.loads(results)
+        columns = df.columns.tolist()
 
-        # STEP 7: Return results
+        explanation = llm_response["explanation"]
+
+        row_count = query_result["row_count"]
+
+        # STEP 8: Save conversation
+        save_conversation(
+            session_id=request.session_id,
+            user_question=request.question,
+            sql_query=validated_sql,
+            explanation=explanation,
+            results=results,
+            columns=columns,
+            row_count=row_count,
+            status="success"
+        )
+
+        # STEP 9: Return response
         return {
             "success": True,
             "status": "success",
             "question": request.question,
             "sql_query": validated_sql,
-            "explanation": llm_response["explanation"],
-            "columns": df.columns.tolist(),
+            "explanation": explanation,
+            "columns": columns,
             "results": results,
-            "row_count": query_result["row_count"],
+            "row_count": row_count,
             "truncated": query_result["truncated"]
         }
 
@@ -228,3 +272,59 @@ def chat_with_dataset(request: ChatRequest):
         )
 
 
+@app.get("/conversation/{session_id}")
+def get_conversation(session_id: str):
+
+    try:
+
+        history = get_recent_conversation(
+            session_id,
+            limit=50
+        )
+
+        return {
+            "success": True,
+            "session_id": session_id,
+            "conversation": history
+        }
+
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session ID."
+        )
+
+    except Exception:
+        logger.exception("Unable to retrieve conversation")
+
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found."
+        )
+
+
+@app.delete("/conversation/{session_id}")
+def delete_conversation(session_id: str):
+
+    try:
+
+        clear_conversation(session_id)
+
+        return {
+            "success": True,
+            "message": "Conversation history cleared."
+        }
+
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session ID."
+        )
+
+    except Exception:
+        logger.exception("Unable to clear conversation")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to clear conversation."
+        )
